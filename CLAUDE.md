@@ -41,8 +41,10 @@ API_URL=              # WordPress site base URL
 WOO_KEY=               # WooCommerce REST API consumer key
 WOO_SECRET_KOD=        # WooCommerce REST API consumer secret
 FILES_CATALOG_PATH=    # directory containing ost.dbf and agasieva.dbf
-TB_BOT_TOKEN=          # optional, Telegram bot token (send_telegram_message helper)
-TG_CHAT_ID=            # optional, Telegram chat id
+MAX_DBF_AGE_DAYS=      # how old ost.dbf/agasieva.dbf may be, default 1
+TB_BOT_TOKEN=          # Telegram bot token for the completion notification
+TG_CHAT_ID=            # Telegram chat id for the completion notification
+TG_PROXY_URL=          # HTTP proxy for api.telegram.org, e.g. http://whatsapp.vibedent.ru:8888
 
 # SSH/WP-CLI product sync (utils/wpcli_sync.py) — see "Sync products" below
 SSH_HOST=               # WordPress server hostname/IP
@@ -56,11 +58,13 @@ WP_SYNC_SCRIPT_PATH=    # remote absolute path where wpcli/sync_products.php is 
 REMOTE_TMP_DIR=         # remote scratch dir for the per-run JSON payload, default /tmp
 ```
 
-DBF files are read with `encoding='cp866'` (UNIKO exports in this legacy codepage). At the end of
-a run, `main.py` posts a completion summary (execution time + freshness of each DBF file, plus the
-product-sync result) to a hardcoded n8n webhook URL — the old Telegram notification path
-(`send_telegram_message`) is still defined in `utils/utils.py` but currently commented out in
-`main.py`.
+DBF files are read with `encoding='cp866'` (UNIKO exports in this legacy codepage). Their export
+date is taken from the DBF header (mtime is a fallback). Before any site writes, `main.py` checks
+both files with `MAX_DBF_AGE_DAYS`; `--allow-stale` bypasses the check for an emergency run. At the
+end of a run, `main.py` sends a completion summary (execution time, DBF freshness, product-sync
+result) directly to Telegram via `send_telegram_message` and `TG_PROXY_URL`. If direct sending
+fails, it falls back to the theme's Telegram sender on the WordPress server over SSH
+(`send_telegram_via_server`).
 
 **Deploying `wpcli/sync_products.php`:** this file is logic, not data — it is not uploaded on every
 run. Copy it to the server once (`scp wpcli/sync_products.php <user>@<host>:$WP_SYNC_SCRIPT_PATH`),
@@ -69,30 +73,35 @@ payload over SFTP and invokes it via `wp eval-file`.
 
 ## Architecture / data flow
 
-`main.py` is the single entry point and runs top-to-bottom as a script (no `if __name__ ==
-"__main__"` guard):
+`main.py` is the single entry point; its work is in `main()`, called from `if __name__ ==
+"__main__"`:
 
 1. **Read & merge DBF data** (`get_stocks_from_dbf` / `get_stocks_seconds_dbf`): parses both DBF
    files into lists of dicts (one row per stock "lot"), then for each primary-network row, looks up
    matching barcodes in the second network and — only for the three known branch-name variants
    handled in that function — appends a synthetic extra row so that branch's stock shows up as a
-   separate lot. Also collects the deduplicated universe of attribute values (brands, categories,
-   MNNs, etc.) across the merged rows.
+   separate lot. Lots of the second network are first aggregated by barcode + branch: their stock is
+   summed, and the latest valid expiry date is kept. Also collects the deduplicated universe of
+   attribute values (brands, categories, MNNs, etc.) across the merged rows.
 2. **Sync taxonomy** (`utils/api.py`): create any product categories that don't exist yet
-   (`create_new_categories` — name comparison is case-insensitive, since category names on the site
-   may have been hand-edited), create the fixed set of product attributes the project expects
-   (`create_new_attributes`), then create any missing terms for each attribute
-   (`get_attribute_terms` + `create_attribute_terms`).
+   (`create_new_categories` — comparison ignores case, extra spaces and HTML entities, since
+   category names on the site may have been hand-edited), create the fixed set of product
+   attributes the project expects
+   (`create_new_attributes`). Attribute terms are created lazily by the PHP sync script.
 3. **Sync products** — groups the merged stock rows by `codtmc` (product code, via
    `group_products_by_codtmc` in `utils/utils.py`) — each group becomes one WooCommerce **simple**
    product (not variable) whose per-branch stock is summed (`calculate_total_ost`) and whose price
    is the max across lots (`find_max_price`). Per-branch stock is stored as one meta_data key per
    branch name (`get_stocks_meta`), not as WooCommerce variations. Existing products (matched by
    SKU = `codtmc`) missing from the new stock file are set to `outofstock` in a first pass; the rest
-   are created or updated depending on whether the SKU already exists on the site.
+   are created or updated depending on whether the SKU already exists on the site. Updates compare
+   the current product with the desired state and skip `save()` when nothing changed. Meta cleanup
+   is limited to the known branch keys in `stock_meta_keys`; foreign plugin meta is preserved.
+   Products without a valid expiry date still re-save on every run because their fallback
+   `"Срок годности"` timestamp is generated from `now()` (known issue, not fixed yet).
 
-   There are **two independent implementations** of this step, and `main.py` calls exactly one of
-   them (see the comment at that call site to switch):
+   There are **two independent implementations** of this step. `main.py` now calls only the
+   WP-CLI path; the REST implementation remains in the tree as an old fallback:
    - **`utils/wpcli_sync.py`** (`sync_products_via_wpcli`, the current live path) — builds the same
      per-product data, ships it as one JSON payload over SFTP to the WordPress server, and runs
      `wpcli/sync_products.php` there via `wp eval-file` (SSH, `paramiko`). The PHP script does the
@@ -116,15 +125,17 @@ payload over SFTP and invokes it via `wp eval-file`.
 
 - `utils/woocommerce.py` — builds the shared `wcapi` client (`woocommerce.API`) from env vars.
 - `utils/api.py` — all WooCommerce REST calls (categories, attributes, terms, products), batched
-  where the API supports it. Category/attribute/term sync here is always used (small volume, not a
-  source of failures); `create_and_update_products`/`get_all_products` are the REST-batch product
-  sync fallback (see "Sync products" above).
+  where the API supports it. Category and attribute creation here is used by the live path; its
+  term helpers are legacy. `create_and_update_products`/`get_all_products` are the REST-batch
+  product sync fallback (see "Sync products" above).
 - `utils/wpcli_sync.py` — live product-sync path: builds the JSON payload (reusing the same
   `utils/utils.py`/`utils/func.py` helpers as the REST path), then pushes it over SSH/SFTP and runs
   it via `wp eval-file` (`paramiko`). No product-CRUD logic lives here — only payload shaping and
-  SSH/SFTP orchestration; the actual WooCommerce writes are in `wpcli/sync_products.php`.
+  SSH/SFTP orchestration; the actual WooCommerce writes are in `wpcli/sync_products.php`. Also
+  contains the SSH fallback for Telegram notifications.
 - `wpcli/sync_products.php` — deployed once to the WordPress server (not per run — see
   Configuration above). Does the create/update/outofstock work via WooCommerce's native CRUD.
+  For a read-only check, pass a second positional argument `dry-run` to `wp eval-file`.
 - `utils/utils.py` — data shaping between DBF rows and WooCommerce payloads (grouping by product
   code, picking min/max price, computing total stock, building meta_data, the branch-name→slug map
   in `ru_to_lat`, Telegram notifier).

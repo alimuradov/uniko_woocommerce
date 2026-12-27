@@ -1,3 +1,4 @@
+import html
 import time
 from utils.woocommerce import wcapi
 from utils.utils import get_attribute_id_by_name, group_products_by_codtmc, \
@@ -5,28 +6,104 @@ from utils.utils import get_attribute_id_by_name, group_products_by_codtmc, \
     get_unique_field_values, find_max_price,  get_latest_date
 from .func import generate_slug, remove_non_digits
 
+
+def _get_all_pages(endpoint, per_page=100):
+    all_items = []
+    page = 1
+    total_pages = 1
+
+    while page <= total_pages:
+        response = wcapi.get(endpoint, params={"per_page": per_page, "page": page})
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Не удалось получить {endpoint} (HTTP {response.status_code})"
+            )
+        try:
+            items = response.json()
+        except ValueError as exc:
+            raise RuntimeError(f"Некорректный JSON от {endpoint}") from exc
+        if not isinstance(items, list):
+            raise RuntimeError(f"Ожидался список от {endpoint}")
+
+        all_items.extend(items)
+        try:
+            total_pages = max(1, int(response.headers.get("X-WP-TotalPages") or 1))
+        except (TypeError, ValueError):
+            total_pages = 1
+        page += 1
+
+    return all_items
+
+
+def get_all_categories():
+    return _get_all_pages("products/categories")
+
+
+def get_all_attributes():
+    return _get_all_pages("products/attributes")
+
+
+def _batch_create(endpoint, items, label):
+    response = wcapi.post(endpoint, {"create": items})
+    if response.status_code != 200:
+        raise RuntimeError(f"Не удалось создать {label} (HTTP {response.status_code})")
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise RuntimeError(f"Некорректный JSON при создании {label}") from exc
+
+    created = result.get("create")
+    if not isinstance(created, list) or len(created) != len(items):
+        raise RuntimeError(f"Неполный ответ при создании {label}")
+    for item in created:
+        if not isinstance(item, dict):
+            raise RuntimeError(f"Ошибка при создании {label}")
+        if item.get("error"):
+            error = item["error"]
+            message = error.get("message") if isinstance(error, dict) else str(error)
+            raise RuntimeError(f"Ошибка при создании {label}: {message}")
+        if "id" not in item:
+            raise RuntimeError(f"Неполный ответ при создании {label}")
+
+    return created
+
+
+def normalize_category_name(name):
+    """Имя категории без различий в регистре и лишних пробелах."""
+    return " ".join(html.unescape(str(name)).split()).lower()
+
+
 def create_new_categories(existing_categories, all_categories):
     # Создание списка новых категорий, отсутствующих в существующих категориях
     # Сравнение без учета регистра, т.к. название категории на сайте могло быть
     # отредактировано вручную (например "БАДы" в DBF -> "Бады" на сайте)
-    existing_names = {item['name'].strip().lower() for item in existing_categories}
-    new_categories = [category for category in all_categories if category.strip().lower() not in existing_names]
+    existing_names = {
+        normalize_category_name(item['name'])
+        for item in existing_categories
+    }
+    new_categories = []
+    seen = set()
+    for category in all_categories:
+        normalized = normalize_category_name(category)
+        if not normalized or normalized in existing_names or normalized in seen:
+            continue
+        seen.add(normalized)
+        new_categories.append(" ".join(html.unescape(str(category)).split()))
+
+    if not new_categories:
+        print("Нет новых категорий")
+        return []
 
     # Подготовка данных для создания новых категорий
-    data = {
-        "create": [{"name": category, "slug": generate_slug(category)} for category in new_categories]
-    }
+    data = [
+        {"name": category, "slug": generate_slug(category)}
+        for category in new_categories
+    ]
 
     # Отправка запроса на создание новых категорий
-    if len(data['create']) > 0:
-        response = wcapi.post("products/categories/batch", data)
-        # Проверка статуса ответа
-        if response.status_code == 200 and  (len(response.json()['create']) == len(data['create'])):
-            print("Новые категории успешно созданы.")
-        else:
-            print("Ошибка при создании новых категорий")        
-    else:
-        print("Нет новых категорий")
+    created = _batch_create("products/categories/batch", data, "категории")
+    print("Новые категории успешно созданы.")
+    return created
     
 
 
@@ -38,7 +115,8 @@ def create_new_attributes(existing_attributes):
         {'name': 'Группа', 'slug': 'pa_group', "has_archives": True, "type": "select"},
         {'name': 'МНН', 'slug': 'pa_mnn', "has_archives": True, "type": "select"},
         {'name': 'Производитель', 'slug': 'pa_factory', "has_archives": True, "type": "select"},
-        {'name': 'Категория', 'slug': 'pa_category', "has_archives": True, "type": "select"},
+        # pa_category не создаём: slug category зарезервирован WordPress,
+        # а этот атрибут в payload и на сайте не используется.
         {'name': 'Филиал', 'slug': 'pa_namepodr', "has_archives": True, "type": "select"},
         {'name': 'Бренд', 'slug': 'pa_brand', "has_archives": True, "type": "select"},
         {'name': 'Срок годности', 'slug': 'pa_datevalid', "has_archives": False},
@@ -53,21 +131,14 @@ def create_new_attributes(existing_attributes):
     ]
     new_attributes = [attr for attr in all_attributes if attr['name'] not in [existing['name'] for existing in existing_attributes]]
 
-    # Подготовка данных для создания новых атрибутов
-    data = {
-        "create": new_attributes
-    }
-
-    # Отправка запроса на создание новых атрибутов
-    if len(data['create']) > 0:
-        response = wcapi.post("products/attributes/batch", data)
-        # Проверка статуса ответа
-        if response.status_code == 200 and  (len(response.json()['create']) == len(data['create'])):
-            print("Новые атрибуты успешно созданы.")
-        else:
-            print("Ошибка при создании новых атрибутов")        
-    else:
+    if not new_attributes:
         print("Нет новых атрибутов")
+        return []
+
+    # Подготовка данных для создания новых атрибутов
+    created = _batch_create("products/attributes/batch", new_attributes, "атрибуты")
+    print("Новые атрибуты успешно созданы.")
+    return created
 
 
 def get_attribute_terms(attribute):

@@ -1,5 +1,8 @@
 import os
 import json
+import base64
+import secrets
+import shlex
 import tempfile
 import time
 
@@ -7,13 +10,14 @@ import paramiko
 from dotenv import load_dotenv
 
 from utils.utils import (
+    BRANCH_META_KEYS,
     group_products_by_codtmc,
     calculate_total_ost,
     find_max_price,
     get_stocks_meta,
-    get_field_values,
-    get_unique_field_values,
+    get_sorted_unique_field_values,
     get_latest_date,
+    normalize_product_name,
 )
 from utils.func import generate_slug
 
@@ -28,6 +32,12 @@ WP_PATH = os.getenv("WP_PATH")
 WP_CLI_BIN = os.getenv("WP_CLI_BIN", "wp")
 WP_SYNC_SCRIPT_PATH = os.getenv("WP_SYNC_SCRIPT_PATH")
 REMOTE_TMP_DIR = os.getenv("REMOTE_TMP_DIR", "/tmp")
+PAYLOAD_VERSION = 2
+REMOTE_TIMEOUT_SECONDS = int(os.getenv("SYNC_TIMEOUT_SECONDS", "1800"))
+
+
+class SyncBusyError(RuntimeError):
+    """На сервере уже выполняется другой синк."""
 
 
 def build_products_payload(stocks):
@@ -36,13 +46,14 @@ def build_products_payload(stocks):
     сетевых вызовов сама - только форма данных.
     """
     grouped = group_products_by_codtmc(stocks)
-    payload = []
+    products = []
     for codtmc, group in grouped.items():
         ostatok = calculate_total_ost(group)
-        payload.append({
+        product_name = normalize_product_name(group[0]['name'])
+        products.append({
             "sku": str(codtmc),
-            "name": group[0]['name'],
-            "slug": generate_slug(group[0]['name']),
+            "name": product_name,
+            "slug": generate_slug(product_name),
             "regular_price": str(find_max_price(group)),
             "stock_quantity": ostatok,
             "stock_status": "instock" if ostatok > 0 else "outofstock",
@@ -50,13 +61,13 @@ def build_products_payload(stocks):
             # Таксономийные (select) атрибуты - термы общие на весь каталог,
             # годится только для значений с малым числом вариантов.
             "attributes": {
-                "pa_farmgroup": get_field_values(group, 'farmgroup'),
-                "pa_group": get_field_values(group, 'group'),
-                "pa_factory": get_field_values(group, 'factory'),
-                "pa_mnn": get_field_values(group, 'mnn'),
-                "pa_brand": get_field_values(group, 'brand'),
+                "pa_farmgroup": get_sorted_unique_field_values(group, 'farmgroup'),
+                "pa_group": get_sorted_unique_field_values(group, 'group'),
+                "pa_factory": get_sorted_unique_field_values(group, 'factory'),
+                "pa_mnn": get_sorted_unique_field_values(group, 'mnn'),
+                "pa_brand": get_sorted_unique_field_values(group, 'brand'),
                 "pa_isrecept": ["Да" if group[0]['isrecept'] else "Нет"],
-                "pa_delupak": get_field_values(group, 'delupak'),
+                "pa_delupak": get_sorted_unique_field_values(group, 'delupak'),
                 "pa_islife": ["Да" if group[0]['islife'] else "Нет"],
             },
             # Кастомные (не таксономийные) атрибуты - значение хранится прямо в
@@ -67,11 +78,15 @@ def build_products_payload(stocks):
             # Не повторять.
             "custom_attributes": {
                 "Срок годности": get_latest_date(group),
-                "Штрихкод": get_unique_field_values(group, 'scancod'),
+                "Штрихкод": get_sorted_unique_field_values(group, 'scancod'),
             },
             "meta_data": {item['key']: item['value'] for item in get_stocks_meta(group)},
         })
-    return payload
+    return {
+        "version": PAYLOAD_VERSION,
+        "stock_meta_keys": list(BRANCH_META_KEYS),
+        "products": products,
+    }
 
 
 def _connect():
@@ -90,21 +105,82 @@ def _connect():
     return ssh
 
 
+def send_telegram_via_server(message):
+    """Резервная отправка через Telegram-отправитель темы на сервере.
+
+    Используется только если прямая отправка с рабочей машины не удалась
+    (например, прокси не пускает IP). На сервере уже настроены бот, чат и
+    рабочий маршрут через прокси.
+    """
+    message = (message or "")[:3500]
+    encoded = base64.b64encode(message.encode("utf-8")).decode("ascii")
+    php_code = (
+        '$m = base64_decode("' + encoded + '"); '
+        'if (!function_exists("apteka149_tg_api_send")) {'
+        ' echo json_encode(array("ok" => false, "description" => "theme sender not available"));'
+        ' exit(0);'
+        ' }'
+        ' $r = apteka149_tg_api_send(htmlspecialchars($m, ENT_QUOTES | ENT_SUBSTITUTE, "UTF-8"));'
+        ' echo json_encode($r);'
+    )
+
+    ssh = _connect()
+    try:
+        command = (
+            f"{shlex.quote(WP_CLI_BIN)} eval {shlex.quote(php_code)} "
+            f"{shlex.quote('--path=' + WP_PATH)} --allow-root"
+        )
+        _, stdout, stderr = ssh.exec_command(command, timeout=120)
+        out = stdout.read().decode("utf-8", errors="replace")
+        err = stderr.read().decode("utf-8", errors="replace")
+        exit_status = stdout.channel.recv_exit_status()
+        if exit_status != 0:
+            raise RuntimeError(
+                f"WP-CLI не смог отправить уведомление через сервер: "
+                f"{err.strip() or out[-500:]}"
+            )
+        for line in reversed(out.strip().splitlines()):
+            line = line.strip()
+            if line.startswith("{"):
+                return json.loads(line)
+        raise RuntimeError("WP-CLI не вернул JSON отправителя Telegram")
+    finally:
+        ssh.close()
+
+
 def _upload_and_run(local_path):
     """Одна попытка: подключиться, залить payload, выполнить sync_products.php."""
     ssh = _connect()
+    remote_path = None
     try:
-        remote_path = f"{REMOTE_TMP_DIR.rstrip('/')}/uniko_sync_{int(time.time())}.json"
+        remote_path = (
+            f"{REMOTE_TMP_DIR.rstrip('/')}/uniko_sync_"
+            f"{int(time.time())}_{secrets.token_hex(4)}.json"
+        )
         sftp = ssh.open_sftp()
-        sftp.put(local_path, remote_path)
+        try:
+            sftp.put(local_path, remote_path)
+            try:
+                sftp.chmod(remote_path, 0o600)
+            except OSError:
+                pass
+        finally:
+            sftp.close()
 
+        wp_command = (
+            f"{shlex.quote(WP_CLI_BIN)} eval-file "
+            f"{shlex.quote(WP_SYNC_SCRIPT_PATH)} {shlex.quote(remote_path)} "
+            f"{shlex.quote('--path=' + WP_PATH)} --allow-root"
+        )
         command = (
-            f"{WP_CLI_BIN} eval-file {WP_SYNC_SCRIPT_PATH} {remote_path} "
-            f"--path={WP_PATH} --allow-root"
+            f"timeout -k 30 {REMOTE_TIMEOUT_SECONDS}s {wp_command} 2>&1"
         )
         # timeout - на каждое чтение: скрипт печатает прогресс каждые 200
         # товаров, 30 минут тишины = соединение мертво, падаем в ретрай.
-        _, stdout, stderr = ssh.exec_command(command, timeout=1800)
+        _, stdout, stderr = ssh.exec_command(
+            command,
+            timeout=REMOTE_TIMEOUT_SECONDS + 120,
+        )
         out = stdout.read().decode("utf-8", errors="replace")
         err = stderr.read().decode("utf-8", errors="replace")
         exit_status = stdout.channel.recv_exit_status()
@@ -114,8 +190,13 @@ def _upload_and_run(local_path):
         if err:
             print("STDERR:", err)
 
+        if exit_status == 2:
+            raise SyncBusyError(out.strip() or "Синк уже выполняется на сервере")
         if exit_status != 0:
-            raise RuntimeError(f"wp eval-file завершился с кодом {exit_status}. stderr: {err}")
+            raise RuntimeError(
+                f"wp eval-file завершился с кодом {exit_status}. "
+                f"Вывод: {out[-2000:]}"
+            )
 
         summary_line = None
         for line in reversed(out.strip().splitlines()):
@@ -127,14 +208,17 @@ def _upload_and_run(local_path):
             raise RuntimeError(f"Не удалось найти JSON-сводку в выводе скрипта. stdout: {out}")
 
         summary = json.loads(summary_line)
-
-        try:
-            sftp.remove(remote_path)
-        except Exception:
-            pass
-
         return summary
     finally:
+        if remote_path:
+            try:
+                sftp = ssh.open_sftp()
+                try:
+                    sftp.remove(remote_path)
+                finally:
+                    sftp.close()
+            except Exception:
+                pass
         ssh.close()
 
 
@@ -158,10 +242,13 @@ def sync_products_via_wpcli(stocks):
         for attempt in range(2):
             try:
                 return _upload_and_run(local_path)
+            except SyncBusyError:
+                raise
             except Exception as e:
                 last_error = e
                 print(f"Попытка синка {attempt + 1}/2 не удалась: {e}")
-                time.sleep(10)
+                if attempt == 0:
+                    time.sleep(10)
         raise RuntimeError(f"Синк через WP-CLI не удался за 2 попытки: {last_error}")
     finally:
         try:

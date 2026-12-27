@@ -1,6 +1,33 @@
 import os
+import time
 import requests
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime, timedelta
+
+
+STOCK_QUANT = Decimal("0.000001")
+
+# Ключи мета-полей, в которых тема показывает остатки по филиалам.
+# Сюда входят текущие филиалы и старые названия, которые ещё могут
+# встречаться в товарах. Чужие meta-поля синк трогать не должен.
+BRANCH_META_KEYS = [
+    "Аптека №149 (ул. Пушкина 50)",
+    "Аптека №149 (ул. 345 ДСД 17)",
+    "Аптека №149 (ул. Сальмана 87А)",
+    "Аптека №149 (ул. Хизроева 8)",
+    "Аптека №149 (Агасиева 26А)",
+    "Аптека №149 (г. Даг. Огни)",
+    "Аптека №149 (Ленина 86)",
+    "Аптека №149 (Шеболдаева 49в)",
+    "Аптека №149 (Агасиева 17А)",
+    "Аптека №149 (второй отдел)",
+    "Аптека №149 (Даг. Огни ул. Революции 52б)",
+    "Аптека №149 (ТЦ Глобус)",
+    "Агасиева 17а",
+    "ПФ (второй отдел)",
+    "г. Огни ул. Революции 52б",
+    "Аптека №149",
+]
 
 def ru_to_lat(st):
     if st == 'ПФ (второй отдел)':
@@ -70,6 +97,38 @@ def get_unique_field_values(objects, key):
     return list(field_values)
 
 
+def get_sorted_unique_field_values(objects, key):
+    return sorted(get_unique_field_values(objects, key), key=lambda value: str(value))
+
+
+def _stock_decimal(value):
+    return Decimal(str(value if value is not None else 0)).quantize(
+        STOCK_QUANT,
+        rounding=ROUND_HALF_UP,
+    )
+
+
+def format_stock(value):
+    """Каноническая строка остатка без экспоненты и хвостов float."""
+    rendered = format(_stock_decimal(value), "f")
+    if "." in rendered:
+        rendered = rendered.rstrip("0").rstrip(".")
+    return rendered
+
+
+def normalize_product_name(name):
+    """Приводит имя к виду, которое сохраняет WordPress (без обратных слэшей)."""
+    return str(name or "").replace("\\", "").strip()
+
+
+def stock_number(value):
+    """Число для JSON: int для целых, float для дробных остатков."""
+    decimal_value = _stock_decimal(value)
+    if decimal_value == decimal_value.to_integral_value():
+        return int(decimal_value)
+    return float(decimal_value)
+
+
 def generate_variations(objects, existing_attributes):
     variations = []  # Список для хранения значений поля
     for obj in objects:
@@ -111,9 +170,9 @@ def get_stocks_meta(obj):
     for item in obj:
         stock_name = item['namepodr']
         try:
-            stock_ost = float(item['ost'])  # Преобразуем остаток в число
+            stock_ost = _stock_decimal(item['ost'])  # Преобразуем остаток в Decimal
         except (ValueError, TypeError):
-            stock_ost = 0  # Если остаток некорректен, считаем его нулевым
+            stock_ost = Decimal("0")  # Если остаток некорректен, считаем его нулевым
 
         if stock_name in stocks_by_filial:
             stocks_by_filial[stock_name] += stock_ost
@@ -122,7 +181,7 @@ def get_stocks_meta(obj):
 
     # Преобразуем словарь в список мета-полей
     stocks_meta = [
-        {'key': stock_name, 'value': str(stock_ost)}  # Преобразуем обратно в строку для мета-поля
+        {'key': stock_name, 'value': format_stock(stock_ost)}
         for stock_name, stock_ost in stocks_by_filial.items()
     ]
 
@@ -130,10 +189,11 @@ def get_stocks_meta(obj):
 
 
 def calculate_total_ost(obj):
-    total_ost = sum(item['ost'] for item in obj)
-    if total_ost == 0:
-        return 0
-    return total_ost
+    total_ost = sum(
+        (_stock_decimal(item['ost']) for item in obj),
+        Decimal("0"),
+    )
+    return stock_number(total_ost)
 
 
 def find_min_price(obj):
@@ -193,19 +253,53 @@ def send_telegram_message(message):
     Отправляет сообщение в группу Telegram.
 
     Аргументы:
-    token (str): API токен вашего бота.
-    chat_id (str): Идентификатор чата или группы (отрицательное число).
     message (str): Текст сообщения.
+
+    Для работы нужны переменные окружения:
+    TB_BOT_TOKEN, TG_CHAT_ID и, при необходимости, TG_PROXY_URL.
     """
-    #Отправляем уведомление в telegramm
-    
     token = os.getenv("TB_BOT_TOKEN")
-    chat_id = os.getenv("TG_CHAT_ID") 
+    chat_id = os.getenv("TG_CHAT_ID")
+    if not token or not chat_id:
+        raise RuntimeError("Не заданы TB_BOT_TOKEN и/или TG_CHAT_ID")
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
+    proxy = (os.getenv("TG_PROXY_URL") or "").strip()
+    proxies = {"http": proxy, "https": proxy} if proxy else None
     payload = {
-        'chat_id': chat_id,
-        'text': message
+        "chat_id": chat_id,
+        "text": (message or "")[:4096],
+        "disable_web_page_preview": True,
     }
-    response = requests.post(url, data=payload)
-    return response
+
+    last_response = None
+    last_error = None
+    for attempt in range(3):
+        try:
+            response = requests.post(
+                url,
+                data=payload,
+                proxies=proxies,
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            last_response = None
+            last_error = exc
+            if "403" in str(exc):
+                raise RuntimeError(
+                    "Прокси отклонил подключение (403). "
+                    "Проверь allowlist IP рабочей машины."
+                ) from exc
+        else:
+            last_response = response
+            if response.status_code not in (429, 500, 502, 503, 504):
+                return response
+        if attempt < 2:
+            time.sleep(2 * (attempt + 1))
+
+    if last_response is not None:
+        return last_response
+    # Не выводим URL: в нём находится токен бота.
+    raise RuntimeError(
+        f"Не удалось отправить сообщение в Telegram ({type(last_error).__name__})"
+    )
